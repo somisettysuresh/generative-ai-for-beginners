@@ -25,7 +25,7 @@ export ANTHROPIC_API_KEY=your-key-here
 Run it on the sample documents:
 
 ```bash
-python generate_test_cases.py sample-docs/ --key AUTH-42 --out test_cases.csv
+python generate_test_cases.py sample-docs/ --key KAN-6 --out test_cases.csv
 ```
 
 Options:
@@ -37,6 +37,8 @@ Options:
 | `--out` | `test_cases.csv` | Output path |
 | `--format` | `csv` | `csv` or `json` (JSON also includes the extracted requirements and gaps) |
 | `--effort` | `high` | How much reasoning Claude spends: `low`, `medium`, `high`, `xhigh`, `max` |
+| `--story-out` | (none) | Also write the story as `00-user-story.md` for agentic-qa-orchestrator (see below) |
+| `--story-url` | `-` | Story URL for that file's header, for example a Jira `/browse/KAN-6` link |
 
 A summary prints to the terminal when it finishes, for example:
 
@@ -46,7 +48,7 @@ Test cases:   41
 By type:      boundary=9, edge=8, negative=12, positive=12
 By priority:  P1=23, P2=15, P3=3
 Gaps found in the documents:
-  - The FSD limits reset requests per user, while the TSD limits them per email address.
+  - AC-3 limits the postal code to 5-10 characters, but the FSD only says it is required.
 ```
 
 ## Output columns
@@ -68,14 +70,28 @@ Gaps found in the documents:
 
 ## Sample documents
 
-`sample-docs/` holds a small, consistent set for a password reset feature:
+`sample-docs/` holds a short set for checkout on [Sauce Demo](https://www.saucedemo.com), story `KAN-6`:
 
-- `prd_password_reset.md`: business goals and high-level requirements
-- `fsd_password_reset.md`: screens, messages, validation rules and limits
-- `tsd_password_reset.md`: API contracts, status codes and token rules
-- `user_story_password_reset.md`: the story with Given/When/Then acceptance criteria
+- `prd_checkout.md`: why checkout matters, scope and the success measure
+- `fsd_checkout.md`: the checkout steps, required fields and their exact error messages
+- `tsd_checkout.md`: page URLs, `data-test` ids and how totals and tax are calculated
+- `user_story_checkout.md`: the story with acceptance criteria AC-1 to AC-5
 
-The documents contain one deliberate inconsistency (the rate limit is per user in the FSD but per email in the TSD), so you can see the agent report it as a gap.
+A few details are planted on purpose: guest checkout is out of scope, the tax rule is stated loosely ("about 8%"), and AC-3 sets a postal code length limit that the FSD does not mention and the live site does not enforce. Expect them to show up as gaps, boundary cases and, later, a real test failure.
+
+## Feeding agentic-qa-orchestrator
+
+The agent can start the QA pipeline in agentic-qa-orchestrator. With `--story-out` it also writes the story in that repo's `00-user-story.md` format (handoff contract, section 1), copied verbatim from the user story document:
+
+```bash
+python generate_test_cases.py sample-docs/ --key KAN-6 \
+  --out ../agentic-qa-orchestrator/artifacts/KAN-6/00-draft-test-cases.csv \
+  --story-out ../agentic-qa-orchestrator/artifacts/KAN-6/00-user-story.md
+```
+
+Then, in the orchestrator repo, run `/qa-orchestrator artifacts/KAN-6/00-user-story.md`.
+
+The CSV from this agent is a first draft for comparison only. `qa-testcase-generator` still writes the official `02-test-cases.csv`, and the reviewer and Gate 1 still apply. Output files are never read back as inputs, even when they sit inside an input folder.
 
 ## Using your own documents
 
