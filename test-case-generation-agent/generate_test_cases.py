@@ -6,8 +6,12 @@ Claude to derive manual test cases: positive, negative, boundary and edge cases,
 each traced back to a requirement in the source documents.
 
 Usage:
-    python generate_test_cases.py sample-docs/ --out test_cases.csv
+    python generate_test_cases.py sample-docs/ --key KAN-6 --out test_cases.csv
     python generate_test_cases.py prd.md fsd.md --key PROJ-123 --format json
+
+With --story-out it also writes the story as a contract-valid
+00-user-story.md (agentic-qa-orchestrator handoff contract, section 1), so the
+orchestrator can start Phase 1 on that file.
 """
 
 from __future__ import annotations
@@ -15,7 +19,9 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import re
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 import anthropic
@@ -38,9 +44,39 @@ CSV_COLUMNS = [
     "expected", "tags", "automatable",
 ]
 
+STORY_SCHEMA = {
+    "type": "object",
+    "description": "The user story, copied verbatim from the user story document (fall back to the PRD only for fields the story lacks).",
+    "properties": {
+        "summary": {"type": "string", "description": "One-line story title, without the key."},
+        "description": {"type": "string", "description": "The story narrative (As a ... I want ... so that ...), verbatim."},
+        "acceptanceCriteria": {
+            "type": "array",
+            "description": "Acceptance criteria in source order, verbatim, one per item, without any 'AC-n:' prefix.",
+            "items": {"type": "string"},
+        },
+        "type": {"type": "string", "description": "Issue type, usually Story."},
+        "priority": {"type": "string", "description": "Priority as written in the source, or '-'."},
+        "status": {"type": "string", "description": "Status as written in the source, or '-'."},
+        "components": {"type": "array", "items": {"type": "string"}},
+        "labels": {"type": "array", "items": {"type": "string"}},
+        "linkedIssues": {
+            "type": "array",
+            "description": "Linked issues as 'KEY (relation): summary'.",
+            "items": {"type": "string"},
+        },
+    },
+    "required": [
+        "summary", "description", "acceptanceCriteria", "type", "priority",
+        "status", "components", "labels", "linkedIssues",
+    ],
+    "additionalProperties": False,
+}
+
 TEST_CASE_SCHEMA = {
     "type": "object",
     "properties": {
+        "story": STORY_SCHEMA,
         "requirements": {
             "type": "array",
             "description": "Atomic, testable requirements extracted from the documents.",
@@ -88,7 +124,7 @@ TEST_CASE_SCHEMA = {
             "items": {"type": "string"},
         },
     },
-    "required": ["requirements", "testCases", "gaps"],
+    "required": ["story", "requirements", "testCases", "gaps"],
     "additionalProperties": False,
 }
 
@@ -111,7 +147,9 @@ Quality:
 - testData uses placeholders such as {"user":"valid_user"}; never real credentials or personal data.
 - Priority follows the requirement; negative and edge cases of a P1 requirement may be P2.
 - automatable is true only for P1 cases that can be scripted deterministically.
-- Only test behaviour the documents state. When a document is ambiguous or two documents disagree, record it in gaps instead of guessing."""
+- Only test behaviour the documents state. When a document is ambiguous or two documents disagree, record it in gaps instead of guessing.
+
+Also fill in `story` from the user story document. Copy text verbatim: do not rewrite, summarise or renumber it. Use "-" for a field the documents do not give, and empty lists for missing components, labels or linked issues."""
 
 
 def classify_doc(path: Path) -> str:
@@ -122,7 +160,8 @@ def classify_doc(path: Path) -> str:
     return "Supporting document"
 
 
-def collect_docs(inputs: list[str]) -> list[Path]:
+def collect_docs(inputs: list[str], exclude: set[Path] | None = None) -> list[Path]:
+    exclude = exclude or set()
     paths: list[Path] = []
     for item in inputs:
         p = Path(item)
@@ -132,6 +171,8 @@ def collect_docs(inputs: list[str]) -> list[Path]:
             paths.append(p)
         else:
             sys.exit(f"error: {item} is not a file or directory")
+    # Never read back our own outputs when they are written next to the inputs.
+    paths = [p for p in paths if p.resolve() not in exclude]
     if not paths:
         sys.exit("error: no .md or .txt documents found in the inputs")
     return paths
@@ -197,6 +238,39 @@ def write_csv(result: dict, out: Path) -> None:
             writer.writerow(row)
 
 
+def _cell(value: str) -> str:
+    value = " ".join(str(value).split())
+    return value.replace("|", "/") or "-"
+
+
+def render_story(story: dict, story_key: str, url: str) -> str:
+    """Render 00-user-story.md in the orchestrator's contract format (section 1)."""
+    fetched_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    rows = [
+        ("Key", story_key),
+        ("Summary", story["summary"]),
+        ("URL", url),
+        ("Type", story["type"] or "Story"),
+        ("Priority", story["priority"]),
+        ("Status", story["status"]),
+        ("Components", ", ".join(story["components"])),
+        ("Labels", ", ".join(story["labels"])),
+        ("Fetched at", fetched_at),
+    ]
+    lines = [f"# {story_key}: {' '.join(story['summary'].split())}", "", "| Field | Value |", "|-------|-------|"]
+    lines += [f"| {name} | {_cell(value)} |" for name, value in rows]
+    lines += ["", "## Description", story["description"].strip() or "-", "", "## Acceptance Criteria"]
+    criteria = [re.sub(r"^\s*AC-\d+\s*[:.)-]\s*", "", c).strip() for c in story["acceptanceCriteria"]]
+    criteria = [" ".join(c.split()) for c in criteria if c]
+    if criteria:
+        lines += [f"- AC-{n}: {c}" for n, c in enumerate(criteria, start=1)]
+    else:
+        lines.append("- (none provided)")
+    lines += ["", "## Linked Issues"]
+    lines += [f"- {' '.join(i.split())}" for i in story["linkedIssues"]] or ["- (none)"]
+    return "\n".join(lines) + "\n"
+
+
 def summarize(result: dict) -> str:
     cases = result["testCases"]
     by_type: dict[str, int] = {}
@@ -227,19 +301,32 @@ def main() -> None:
     parser.add_argument("--out", default="test_cases.csv", help="Output file (default: test_cases.csv)")
     parser.add_argument("--format", choices=["csv", "json"], default="csv")
     parser.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"], default="high")
+    parser.add_argument(
+        "--story-out",
+        help="Also write the story as a contract-valid 00-user-story.md for agentic-qa-orchestrator, "
+        "e.g. ../agentic-qa-orchestrator/artifacts/KAN-6/00-user-story.md",
+    )
+    parser.add_argument("--story-url", default="-", help="Story URL for the 00-user-story.md header (default: -)")
     args = parser.parse_args()
 
-    docs = collect_docs(args.inputs)
+    out = Path(args.out)
+    story_out = Path(args.story_out) if args.story_out else None
+    exclude = {out.resolve()} | ({story_out.resolve()} if story_out else set())
+    docs = collect_docs(args.inputs, exclude)
     print(f"Reading {len(docs)} document(s): " + ", ".join(d.name for d in docs), file=sys.stderr)
     result = generate(docs, args.key, args.effort)
 
-    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
     if args.format == "json":
         out.write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
     else:
         write_csv(result, out)
     print(summarize(result), file=sys.stderr)
     print(f"Wrote {out}", file=sys.stderr)
+    if story_out:
+        story_out.parent.mkdir(parents=True, exist_ok=True)
+        story_out.write_text(render_story(result["story"], args.key, args.story_url), encoding="utf-8")
+        print(f"Wrote {story_out}", file=sys.stderr)
 
 
 if __name__ == "__main__":
